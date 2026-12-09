@@ -1,0 +1,198 @@
+From d5127341c7d0b41fd5ff0d764b1c7bbe3f0534fe Mon Sep 17 00:00:00 2001
+From: AIreka-Tinymaix <aireka@sipeed.local>
+Date: Wed, 9 Dec 2026 03:36:38 +0100
+Subject: [PATCH] feat(aireka): GCC 12-14 RV32IMAFC zicsr support, raw USB RX
+ hook, and non-blocking USB CDC init
+
+---
+ bsp/bsp_common/platform/syscalls.c        | 21 +++++++++++++++++++--
+ components/usb_stdio/usb_stdio.c          | 23 +++++++++++++++++++----
+ components/usb_stdio/usb_stdio.h          |  3 +++
+ drivers/bl702_driver/cpu_flags.cmake      | 11 ++++++++++-
+ tools/cmake/compiler_flags.cmake          |  2 +-
+ tools/cmake/riscv64-unknown-elf-gcc.cmake | 18 +++++++++++++++++-
+ 6 files changed, 69 insertions(+), 9 deletions(-)
+
+diff --git a/bsp/bsp_common/platform/syscalls.c b/bsp/bsp_common/platform/syscalls.c
+index e70ac39..b0d322a 100644
+--- a/bsp/bsp_common/platform/syscalls.c
++++ b/bsp/bsp_common/platform/syscalls.c
+@@ -196,6 +196,16 @@ int _wait_r(struct _reent *ptr, int *status)
+     return -1;
+ }
+ 
++__attribute__((weak)) struct _reent *__getreent(void)
++{
++    return _impure_ptr;
++}
++
++__attribute__((weak)) void *usb_stdio_get_tx_rb(void)
++{
++    return NULL;
++}
++
+ _ssize_t _write_r(struct _reent *ptr, int fd, const void *buf, size_t nbytes)
+ {
+ #ifndef CONF_VFS_ENABLE
+@@ -206,9 +216,16 @@ _ssize_t _write_r(struct _reent *ptr, int fd, const void *buf, size_t nbytes)
+     }
+     return 0;
+ #else
+-    extern void *usb_stdio_get_tx_rb();
+     extern uint32_t Ring_Buffer_Write_Force(void *rbType, const uint8_t *data, uint32_t length);
+-    Ring_Buffer_Write_Force(usb_stdio_get_tx_rb(), buf, nbytes);
++    void *rb = usb_stdio_get_tx_rb();
++    if (rb) {
++        Ring_Buffer_Write_Force(rb, buf, nbytes);
++    } else {
++        struct device *uart = device_find("debug_log");
++        if (uart && ((STDOUT_FILENO == fd) || (STDERR_FILENO == fd))) {
++            device_write(uart, 0, (uint8_t *)buf, nbytes);
++        }
++    }
+     return 0;
+ #endif
+ #else
+diff --git a/components/usb_stdio/usb_stdio.c b/components/usb_stdio/usb_stdio.c
+index 5f04292..033bdc3 100644
+--- a/components/usb_stdio/usb_stdio.c
++++ b/components/usb_stdio/usb_stdio.c
+@@ -1,5 +1,6 @@
+ #if defined(M0SENSE_USE_USBSTDIO)
+ 
++#include <hal_mtimer.h>
+ #include <hal_usb.h>
+ /* usb stack core */
+ #include <usbd_core.h>
+@@ -86,6 +87,13 @@ USB_DESC_SECTION static const uint8_t cdc_descriptor[] = {
+     0x00
+ };
+ 
++static void (*s_usb_rx_hook)(const uint8_t *data, uint32_t len) = NULL;
++
++void usb_stdio_set_rx_hook(void (*hook)(const uint8_t *data, uint32_t len))
++{
++    s_usb_rx_hook = hook;
++}
++
+ static void usbd_cdc_acm_bulk_out(uint8_t ep)
+ {
+     uint32_t actual_read_length = 0;
+@@ -96,8 +104,12 @@ static void usbd_cdc_acm_bulk_out(uint8_t ep)
+         usbd_ep_set_stall(ep);
+         return;
+     }
+-    for (uint32_t i = 0; i < actual_read_length; i++) {
+-        shell_handler(out_buffer[i]);
++    if (s_usb_rx_hook) {
++        s_usb_rx_hook(out_buffer, actual_read_length);
++    } else {
++        for (uint32_t i = 0; i < actual_read_length; i++) {
++            shell_handler(out_buffer[i]);
++        }
+     }
+     usbd_ep_read(ep, NULL, 0, NULL);
+ }
+@@ -119,7 +131,7 @@ static usbd_endpoint_t cdc_in_ep = { .ep_addr = CDC_IN_EP, .ep_cb = usbd_cdc_acm
+ void usb_stdio_init()
+ {
+     shell_init();
+-    shell_set_print(printf);
++    shell_set_print((void (*)(char *, ...))printf);
+ 
+ #define USB_TX_RINGBUFFER_SIZE (8 * 1024)
+     static uint8_t usb_tx_mem[USB_TX_RINGBUFFER_SIZE] __attribute__((section(".system_ram")));
+@@ -139,7 +151,10 @@ void usb_stdio_init()
+         device_control(usb_fs, DEVICE_CTRL_SET_INT, (void *)(USB_EP1_DATA_OUT_IT | USB_EP2_DATA_IN_IT));
+     }
+ 
+-    while (!usb_device_is_configured()) {
++    uint32_t wait_ms = 0;
++    while (!usb_device_is_configured() && wait_ms < 1200) {
++        mtimer_delay_ms(10);
++        wait_ms += 10;
+     }
+ }
+ 
+diff --git a/components/usb_stdio/usb_stdio.h b/components/usb_stdio/usb_stdio.h
+index 234745e..6cd79df 100644
+--- a/components/usb_stdio/usb_stdio.h
++++ b/components/usb_stdio/usb_stdio.h
+@@ -4,7 +4,10 @@
+ 
+ #include <ring_buffer.h>
+ 
++#include <stdint.h>
++
+ extern void usb_stdio_init();
++extern void usb_stdio_set_rx_hook(void (*hook)(const uint8_t *data, uint32_t len));
+ extern Ring_Buffer_Type *usb_stdio_get_tx_rb();
+ 
+ #endif /* M0SENSE_USE_USBSTDIO */
+\ No newline at end of file
+diff --git a/drivers/bl702_driver/cpu_flags.cmake b/drivers/bl702_driver/cpu_flags.cmake
+index 484d5b2..cffa379 100644
+--- a/drivers/bl702_driver/cpu_flags.cmake
++++ b/drivers/bl702_driver/cpu_flags.cmake
+@@ -1,6 +1,15 @@
+ ﻿SET(CPU_ARCH "RISCV")
+ SET(MCPU "riscv-e24")
+-SET(MARCH "rv32imafc")
++execute_process(
++    COMMAND ${CMAKE_C_COMPILER} -march=rv32imafc_zicsr_zifencei -mabi=ilp32f -E -x c /dev/null -o /dev/null
++    RESULT_VARIABLE _GCC_HAS_ZICSR
++    ERROR_QUIET
++)
++if(_GCC_HAS_ZICSR EQUAL 0)
++    SET(MARCH "rv32imafc_zicsr_zifencei")
++else()
++    SET(MARCH "rv32imafc")
++endif()
+ SET(MABI "ilp32f")
+ 
+ list(APPEND GLOBAL_C_FLAGS -march=${MARCH} -mabi=${MABI})
+diff --git a/tools/cmake/compiler_flags.cmake b/tools/cmake/compiler_flags.cmake
+index c2f79ab..ec3779d 100644
+--- a/tools/cmake/compiler_flags.cmake
++++ b/tools/cmake/compiler_flags.cmake
+@@ -2,7 +2,7 @@ list(APPEND GLOBAL_C_FLAGS -O2 -g3)
+ list(APPEND GLOBAL_C_FLAGS -fno-jump-tables -fshort-enums -fno-common -fms-extensions -ffunction-sections -fdata-sections -fstrict-volatile-bitfields -ffast-math)
+ list(APPEND GLOBAL_C_FLAGS -Wall -Wshift-negative-value -Wchar-subscripts -Wformat -Wuninitialized -Winit-self -Wignored-qualifiers -Wunused -Wundef)
+ list(APPEND GLOBAL_C_FLAGS -msmall-data-limit=4)
+-list(APPEND GLOBAL_C_FLAGS -Wtype-limits)
++list(APPEND GLOBAL_C_FLAGS -Wtype-limits -Wno-implicit-function-declaration -Wno-incompatible-pointer-types -Wno-int-conversion)
+ 
+ list(APPEND GLOBAL_LD_FLAGS -Wl,--cref -Wl,--gc-sections -nostartfiles -g3)
+ list(APPEND GLOBAL_LD_FLAGS -fms-extensions -ffunction-sections -fdata-sections)
+diff --git a/tools/cmake/riscv64-unknown-elf-gcc.cmake b/tools/cmake/riscv64-unknown-elf-gcc.cmake
+index 1565166..436d87d 100644
+--- a/tools/cmake/riscv64-unknown-elf-gcc.cmake
++++ b/tools/cmake/riscv64-unknown-elf-gcc.cmake
+@@ -10,7 +10,23 @@ elseif(UNIX OR APPLE)
+     set(TOOLCHAIN_SUFFIX "")
+ endif()
+ 
+-set(TOOLCHAIN_PREFIX riscv64-unknown-elf-)
++if(NOT DEFINED TOOLCHAIN_PREFIX)
++    foreach(_cand riscv64-unknown-elf- riscv32-esp-elf- riscv32-unknown-elf-)
++        execute_process(
++            COMMAND ${WHERE_CMD} ${_cand}gcc
++            OUTPUT_VARIABLE _cand_path
++            OUTPUT_STRIP_TRAILING_WHITESPACE
++            ERROR_QUIET
++        )
++        if(_cand_path)
++            set(TOOLCHAIN_PREFIX ${_cand})
++            break()
++        endif()
++    endforeach()
++    if(NOT DEFINED TOOLCHAIN_PREFIX)
++        set(TOOLCHAIN_PREFIX riscv64-unknown-elf-)
++    endif()
++endif()
+ 
+ execute_process(
+   COMMAND ${WHERE_CMD} ${TOOLCHAIN_PREFIX}gcc
+-- 
+2.56.1
+

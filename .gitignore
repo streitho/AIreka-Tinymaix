@@ -1,0 +1,7 @@
+bl_mcu_sdk/
+build/
+out/
+submodule_commit_info.txt
+__pycache__/
+*.pyc
+.DS_Store
